@@ -941,7 +941,7 @@ static bool get_cache_path(const char *root_path, char *out, size_t out_sz, bool
     if (!home || !*home) return false;
 
     char d1[PATH_MAX], d2[PATH_MAX];
-    join_path(d1, sizeof(d1), home, ".config");
+    join_path(d1, sizeof(d1), home, ".cache");
     join_path(d2, sizeof(d2), d1, "da");
     if (ensure_dir) {
         mkdir(d1, 0755);
