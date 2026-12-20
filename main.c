@@ -508,13 +508,10 @@ static void *scan_worker(void *arg) {
                     child->name = arena_strdup(ctx->arena, de->d_name);
                     child->first_child = NULL;
                     node_add_child_locked(dir, child);
-                    if (st.st_dev == ctx->root_dev) {
-                        scan_push_locked(ctx, child);
-                    }
+                    scan_push_locked(ctx, child);
                     pthread_mutex_unlock(&ctx->mu);
                     add_items++;
                 } else {
-                    if (st.st_dev != ctx->root_dev) continue;
                     if (st.st_nlink > 1) {
                         pthread_mutex_lock(&ctx->mu);
                         bool fresh = inoset_insert(&ctx->seen_inodes, st.st_dev, st.st_ino);
@@ -1060,21 +1057,23 @@ static bool load_cache(App *app) {
     return true;
 }
 
-static bool cache_is_fresh(const Node *root) {
-    if (!root) return false;
-    struct stat rst;
-    if (stat(root->name, &rst) != 0) return false;
-    if ((int64_t)rst.st_mtime != root->mtime_sec) return false;
+static bool cache_dir_fresh(const Node *n, const char *path) {
+    if (is_virtual_fs_path(path)) return true;
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    if ((int64_t)st.st_mtime != n->mtime_sec) return false;
 
-    for (Node *c = root->first_child; c; c = c->next_sibling) {
+    for (Node *c = n->first_child; c; c = c->next_sibling) {
         char cpath[PATH_MAX];
-        join_path(cpath, sizeof(cpath), root->name, c->name);
-        struct stat cst;
-        if (lstat(cpath, &cst) != 0 || !S_ISDIR(cst.st_mode)) return false;
-        if (cst.st_dev == rst.st_dev && (int64_t)cst.st_mtime != c->mtime_sec)
-            return false;
+        join_path(cpath, sizeof(cpath), path, c->name);
+        if (!cache_dir_fresh(c, cpath)) return false;
     }
     return true;
+}
+
+static bool cache_is_fresh(const Node *root) {
+    if (!root) return false;
+    return cache_dir_fresh(root, root->name);
 }
 
 static void handle_key(App *app, unsigned char c) {
