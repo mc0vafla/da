@@ -6,15 +6,12 @@ SRC     := main.c
 
 PREFIX  ?= /usr/local
 
-.PHONY: all clean install
+.PHONY: all clean
 
 all: $(TARGET)
 
 $(TARGET): $(SRC)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
-
-install: $(TARGET)
-	install -Dm755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(TARGET)
 
 clean:
 	rm -f $(TARGET)
