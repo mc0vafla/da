@@ -37,6 +37,7 @@
 #define MAX_WORKERS      8
 #define BAR_WIDTH        14
 #define WORKER_STACK     (256u * 1024u)
+#define CACHE_IO_BUF     (64u * 1024u)
 
 typedef struct ArenaBlock {
     struct ArenaBlock *next;
@@ -78,7 +79,8 @@ static ArenaBlock *arena_new_block(size_t cap) {
 
 static void *arena_alloc(Arena *a, size_t size, size_t align) {
     if (!a->head) {
-        size_t cap = size + align > ARENA_BLOCK_SIZE ? size + align : ARENA_BLOCK_SIZE;
+        size_t need = size + align;
+        size_t cap = need > ARENA_BLOCK_SIZE ? need : ARENA_BLOCK_SIZE;
         a->head = arena_new_block(cap);
         a->cur = a->head;
     }
@@ -86,28 +88,43 @@ static void *arena_alloc(Arena *a, size_t size, size_t align) {
     size_t mask = align - 1;
     size_t pos = (b->used + mask) & ~mask;
     if (pos + size > b->cap) {
-        size_t cap = size > ARENA_BLOCK_SIZE ? size : ARENA_BLOCK_SIZE;
-        ArenaBlock *nb = arena_new_block(cap);
-        nb->next = b->next;
-        b->next = nb;
-        a->cur = nb;
-        b = nb;
-        pos = 0;
+        if (b->next && size <= b->next->cap) {
+            b = b->next;
+            b->used = 0;
+            a->cur = b;
+            pos = 0;
+        } else {
+            size_t need = size + align;
+            size_t cap = need > ARENA_BLOCK_SIZE ? need : ARENA_BLOCK_SIZE;
+            ArenaBlock *nb = arena_new_block(cap);
+            nb->next = b->next;
+            b->next = nb;
+            a->cur = nb;
+            b = nb;
+            pos = 0;
+        }
     }
     b->used = pos + size;
     return b->data + pos;
 }
 
-static char *arena_strdup(Arena *a, const char *s) {
-    size_t n = strlen(s) + 1;
-    char *p = arena_alloc(a, n, 1);
-    memcpy(p, s, n);
+static char *arena_strdup_n(Arena *a, const char *s, size_t len) {
+    char *p = arena_alloc(a, len + 1, 1);
+    if (len > 0) memcpy(p, s, len);
+    p[len] = '\0';
     return p;
+}
+
+static char *arena_strdup(Arena *a, const char *s) {
+    return arena_strdup_n(a, s, strlen(s));
 }
 
 static void arena_reset(Arena *a) {
     if (!a->head) return;
-    for (ArenaBlock *b = a->head; b; b = b->next) b->used = 0;
+    for (ArenaBlock *b = a->head; b; b = b->next) {
+        if (b->used == 0) break;
+        b->used = 0;
+    }
     a->cur = a->head;
 }
 
@@ -159,13 +176,29 @@ typedef struct {
 } InoKey;
 
 typedef struct {
-    InoKey  *keys;
-    uint8_t *used;
-    size_t   cap;
-    size_t   len;
+    InoKey *keys;
+    size_t  cap;
+    size_t  len;
 } InoSet;
 
 typedef struct {
+    dev_t    dev;
+    ino_t    ino;
+    uint64_t sz;
+} PendingHardlink;
+
+struct ScanCtx;
+
+typedef struct {
+    struct ScanCtx  *ctx;
+    Arena           *arena;
+    Node           **local_dirs;
+    size_t           local_dirs_cap;
+    PendingHardlink *local_hl;
+    size_t           local_hl_cap;
+} ScanWorkerArg;
+
+typedef struct ScanCtx {
     Node          **q;
     size_t          head;
     size_t          tail;
@@ -173,12 +206,13 @@ typedef struct {
     int             active;
     bool            done;
     bool            abort;
+    uint64_t        version;
     dev_t           root_dev;
-    Arena          *arena;
     InoSet          seen_inodes;
     pthread_mutex_t mu;
     pthread_cond_t  cv;
     pthread_t      *threads;
+    ScanWorkerArg  *args;
     int             nthreads;
 } ScanCtx;
 
@@ -193,10 +227,12 @@ typedef struct {
 typedef struct {
     char           root_path[PATH_MAX];
     Arena          arena;
+    Arena          worker_arenas[MAX_WORKERS];
     Arena          file_arena;
     Node          *root_node;
     Node          *cur_node;
     ScanCtx       *scan;
+    uint64_t       last_scan_ver;
     ViewItem      *view;
     size_t         view_len;
     size_t         view_cap;
@@ -220,27 +256,36 @@ typedef struct {
 static volatile sig_atomic_t g_resized = 0;
 static volatile sig_atomic_t g_quit    = 0;
 
-static void join_path(char *out, size_t out_sz, const char *dir, const char *name) {
-    if (out_sz == 0) return;
-    size_t dlen = strlen(dir);
-    size_t nlen = strlen(name);
+static inline bool is_dot_entry(const char *name) {
+    return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
+}
+
+static size_t join_path_n(char *out, size_t out_sz, const char *dir, size_t dlen,
+                          const char *name, size_t nlen) {
+    if (out_sz == 0) return 0;
     if (dlen == 1 && dir[0] == '/') {
-        size_t copy = nlen < out_sz - 1 ? nlen : out_sz - 1;
+        size_t copy = nlen < out_sz - 2 ? nlen : out_sz - 2;
         out[0] = '/';
         memcpy(out + 1, name, copy);
         out[1 + copy] = '\0';
-    } else {
-        size_t pos = dlen < out_sz - 1 ? dlen : out_sz - 1;
-        memcpy(out, dir, pos);
-        if (pos < out_sz - 1) out[pos++] = '/';
-        size_t rem = out_sz - 1 - pos;
-        size_t copy = nlen < rem ? nlen : rem;
-        memcpy(out + pos, name, copy);
-        out[pos + copy] = '\0';
+        return 1 + copy;
     }
+    size_t pos = dlen < out_sz - 1 ? dlen : out_sz - 1;
+    memcpy(out, dir, pos);
+    if (pos < out_sz - 1) out[pos++] = '/';
+    size_t rem = out_sz - 1 - pos;
+    size_t copy = nlen < rem ? nlen : rem;
+    memcpy(out + pos, name, copy);
+    out[pos + copy] = '\0';
+    return pos + copy;
 }
 
-static void build_node_path(const Node *n, char *out, size_t out_sz) {
+static void join_path(char *out, size_t out_sz, const char *dir, const char *name) {
+    join_path_n(out, out_sz, dir, strlen(dir), name, strlen(name));
+}
+
+static size_t build_node_path(const Node *n, char *out, size_t out_sz) {
+    if (out_sz == 0) return 0;
     const Node *stack[256];
     int depth = 0;
     const Node *cur = n;
@@ -250,14 +295,25 @@ static void build_node_path(const Node *n, char *out, size_t out_sz) {
     }
     if (depth == 0) {
         out[0] = '\0';
-        return;
+        return 0;
     }
-    snprintf(out, out_sz, "%s", stack[depth - 1]->name);
+    const char *base = stack[depth - 1]->name;
+    size_t pos = strlen(base);
+    if (pos >= out_sz) pos = out_sz - 1;
+    memcpy(out, base, pos);
     for (int i = depth - 2; i >= 0; i--) {
-        char tmp[PATH_MAX];
-        join_path(tmp, sizeof(tmp), out, stack[i]->name);
-        snprintf(out, out_sz, "%s", tmp);
+        const char *seg = stack[i]->name;
+        size_t slen = strlen(seg);
+        if (!(pos == 1 && out[0] == '/')) {
+            if (pos < out_sz - 1) out[pos++] = '/';
+        }
+        size_t rem = out_sz - 1 - pos;
+        size_t copy = slen < rem ? slen : rem;
+        memcpy(out + pos, seg, copy);
+        pos += copy;
     }
+    out[pos] = '\0';
+    return pos;
 }
 
 static size_t utf8_len(const char *s) {
@@ -366,7 +422,7 @@ static void enable_raw_mode(App *app) {
     (void)!write(STDOUT_FILENO, seq, strlen(seq));
 }
 
-static uint64_t hash_ino(dev_t d, ino_t i) {
+static inline uint64_t hash_ino(dev_t d, ino_t i) {
     uint64_t h = ((uint64_t)d * 11400714819323198485ULL) ^ ((uint64_t)i * 14029467366897019727ULL);
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccdULL;
@@ -376,67 +432,52 @@ static uint64_t hash_ino(dev_t d, ino_t i) {
 
 static void inoset_grow(InoSet *s) {
     size_t new_cap = s->cap ? s->cap * 2 : 1024;
-    InoKey *nk = xmalloc(new_cap * sizeof(InoKey));
-    uint8_t *nu = calloc(new_cap, 1);
-    if (!nu) exit(1);
+    InoKey *nk = calloc(new_cap, sizeof(InoKey));
+    if (!nk) {
+        perror("calloc");
+        exit(1);
+    }
+    size_t mask = new_cap - 1;
     for (size_t i = 0; i < s->cap; i++) {
-        if (s->used[i]) {
-            size_t idx = (size_t)(hash_ino(s->keys[i].dev, s->keys[i].ino) & (new_cap - 1));
-            while (nu[idx]) idx = (idx + 1) & (new_cap - 1);
+        if (s->keys[i].ino != 0 || s->keys[i].dev != 0) {
+            size_t idx = (size_t)(hash_ino(s->keys[i].dev, s->keys[i].ino) & mask);
+            while (nk[idx].ino != 0 || nk[idx].dev != 0) idx = (idx + 1) & mask;
             nk[idx] = s->keys[i];
-            nu[idx] = 1;
         }
     }
     free(s->keys);
-    free(s->used);
     s->keys = nk;
-    s->used = nu;
     s->cap = new_cap;
 }
 
 static bool inoset_insert(InoSet *s, dev_t d, ino_t ino) {
-    if (s->len * 2 >= s->cap) inoset_grow(s);
-    size_t idx = (size_t)(hash_ino(d, ino) & (s->cap - 1));
-    while (s->used[idx]) {
+    if (d == 0 && ino == 0) return true;
+    if ((s->len + 1) * 2 >= s->cap) inoset_grow(s);
+    size_t mask = s->cap - 1;
+    size_t idx = (size_t)(hash_ino(d, ino) & mask);
+    while (s->keys[idx].ino != 0 || s->keys[idx].dev != 0) {
         if (s->keys[idx].dev == d && s->keys[idx].ino == ino) return false;
-        idx = (idx + 1) & (s->cap - 1);
+        idx = (idx + 1) & mask;
     }
     s->keys[idx].dev = d;
     s->keys[idx].ino = ino;
-    s->used[idx] = 1;
     s->len++;
     return true;
 }
 
 static void inoset_free(InoSet *s) {
     free(s->keys);
-    free(s->used);
     s->keys = NULL;
-    s->used = NULL;
     s->cap = 0;
     s->len = 0;
 }
 
-static bool is_virtual_fs_path(const char *path) {
-    return strcmp(path, "/proc") == 0 ||
-           strcmp(path, "/sys") == 0 ||
-           strcmp(path, "/dev") == 0 ||
-           strcmp(path, "/run") == 0;
-}
-
-static void node_add_child_locked(Node *parent, Node *child) {
-    child->parent = parent;
-    child->next_sibling = parent->first_child;
-    parent->first_child = child;
-}
-
-static void scan_push_locked(ScanCtx *ctx, Node *n) {
-    if (ctx->tail == ctx->cap) {
-        ctx->cap = ctx->cap ? ctx->cap * 2 : 128;
-        ctx->q = xrealloc(ctx->q, ctx->cap * sizeof(Node *));
-    }
-    ctx->q[ctx->tail++] = n;
-    pthread_cond_signal(&ctx->cv);
+static inline bool is_virtual_fs_path(const char *path, size_t len) {
+    if (path[0] != '/' || len > 5 || len < 4) return false;
+    if (len == 5) return memcmp(path, "/proc", 5) == 0;
+    return memcmp(path, "/sys", 4) == 0 ||
+           memcmp(path, "/dev", 4) == 0 ||
+           memcmp(path, "/run", 4) == 0;
 }
 
 static void propagate_locked(Node *dir, uint64_t add_bytes, uint64_t add_items) {
@@ -447,7 +488,10 @@ static void propagate_locked(Node *dir, uint64_t add_bytes, uint64_t add_items) 
 }
 
 static void *scan_worker(void *arg) {
-    ScanCtx *ctx = (ScanCtx *)arg;
+    ScanWorkerArg *wa = (ScanWorkerArg *)arg;
+    ScanCtx *ctx = wa->ctx;
+    Arena *wa_arena = wa->arena;
+
     for (;;) {
         pthread_mutex_lock(&ctx->mu);
         while (!ctx->done && !ctx->abort && ctx->head == ctx->tail) {
@@ -464,12 +508,16 @@ static void *scan_worker(void *arg) {
             return NULL;
         }
         Node *dir = ctx->q[ctx->head++];
+        if (ctx->head == ctx->tail) {
+            ctx->head = 0;
+            ctx->tail = 0;
+        }
         ctx->active++;
         char dir_path[PATH_MAX];
-        build_node_path(dir, dir_path, sizeof(dir_path));
+        size_t dir_len = build_node_path(dir, dir_path, sizeof(dir_path));
         pthread_mutex_unlock(&ctx->mu);
 
-        if (is_virtual_fs_path(dir_path)) {
+        if (is_virtual_fs_path(dir_path, dir_len)) {
             pthread_mutex_lock(&ctx->mu);
             ctx->active--;
             if (ctx->head == ctx->tail && ctx->active == 0) {
@@ -485,51 +533,94 @@ static void *scan_worker(void *arg) {
             int dfd = dirfd(dp);
             uint64_t add_bytes = 0;
             uint64_t add_items = 0;
+            size_t local_dir_len = 0;
+            size_t local_hl_len = 0;
             struct dirent *de;
 
             while ((de = readdir(dp)) != NULL) {
-                if (de->d_name[0] == '.' &&
-                    (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
-                    continue;
+                const char *dname = de->d_name;
+                if (is_dot_entry(dname)) continue;
 
                 struct stat st;
-                if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+                if (fstatat(dfd, dname, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
 
                 if (S_ISDIR(st.st_mode)) {
-                    pthread_mutex_lock(&ctx->mu);
-                    if (ctx->abort) {
-                        pthread_mutex_unlock(&ctx->mu);
-                        break;
-                    }
-                    Node *child = arena_alloc(ctx->arena, sizeof(Node), _Alignof(Node));
+                    size_t nlen = strlen(dname);
+                    Node *child = arena_alloc(wa_arena, sizeof(Node), _Alignof(Node));
                     child->size = 0;
                     child->items = 0;
                     child->mtime_sec = (int64_t)st.st_mtime;
-                    child->name = arena_strdup(ctx->arena, de->d_name);
+                    child->name = arena_strdup_n(wa_arena, dname, nlen);
+                    child->parent = dir;
                     child->first_child = NULL;
-                    node_add_child_locked(dir, child);
-                    scan_push_locked(ctx, child);
-                    pthread_mutex_unlock(&ctx->mu);
+                    child->next_sibling = NULL;
+
+                    if (local_dir_len == wa->local_dirs_cap) {
+                        wa->local_dirs_cap = wa->local_dirs_cap ? wa->local_dirs_cap * 2 : 32;
+                        wa->local_dirs = xrealloc(wa->local_dirs, wa->local_dirs_cap * sizeof(Node *));
+                    }
+                    wa->local_dirs[local_dir_len++] = child;
                     add_items++;
                 } else {
-                    if (st.st_nlink > 1) {
-                        pthread_mutex_lock(&ctx->mu);
-                        bool fresh = inoset_insert(&ctx->seen_inodes, st.st_dev, st.st_ino);
-                        pthread_mutex_unlock(&ctx->mu);
-                        if (!fresh) continue;
-                    }
                     uint64_t sz = (uint64_t)st.st_blocks * 512u;
                     if (sz == 0 && st.st_size > 0 && S_ISLNK(st.st_mode))
                         sz = (uint64_t)st.st_size;
-                    add_bytes += sz;
-                    add_items++;
+                    if (st.st_nlink > 1) {
+                        if (local_hl_len == wa->local_hl_cap) {
+                            wa->local_hl_cap = wa->local_hl_cap ? wa->local_hl_cap * 2 : 32;
+                            wa->local_hl = xrealloc(wa->local_hl, wa->local_hl_cap * sizeof(PendingHardlink));
+                        }
+                        wa->local_hl[local_hl_len].dev = st.st_dev;
+                        wa->local_hl[local_hl_len].ino = st.st_ino;
+                        wa->local_hl[local_hl_len].sz = sz;
+                        local_hl_len++;
+                    } else {
+                        add_bytes += sz;
+                        add_items++;
+                    }
                 }
             }
             closedir(dp);
 
-            if (add_bytes > 0 || add_items > 0) {
+            if (local_dir_len > 0 || local_hl_len > 0 || add_bytes > 0 || add_items > 0) {
                 pthread_mutex_lock(&ctx->mu);
-                propagate_locked(dir, add_bytes, add_items);
+                if (!ctx->abort) {
+                    for (size_t i = 0; i < local_hl_len; i++) {
+                        if (inoset_insert(&ctx->seen_inodes, wa->local_hl[i].dev, wa->local_hl[i].ino)) {
+                            add_bytes += wa->local_hl[i].sz;
+                            add_items++;
+                        }
+                    }
+                    if (local_dir_len > 0) {
+                        for (size_t i = 0; i < local_dir_len; i++) {
+                            Node *child = wa->local_dirs[i];
+                            child->next_sibling = dir->first_child;
+                            dir->first_child = child;
+                        }
+                        if (ctx->head == ctx->tail) {
+                            ctx->head = 0;
+                            ctx->tail = 0;
+                        }
+                        size_t need = ctx->tail + local_dir_len;
+                        if (need > ctx->cap) {
+                            size_t ncap = ctx->cap ? ctx->cap * 2 : 128;
+                            while (ncap < need) ncap *= 2;
+                            ctx->q = xrealloc(ctx->q, ncap * sizeof(Node *));
+                            ctx->cap = ncap;
+                        }
+                        memcpy(ctx->q + ctx->tail, wa->local_dirs, local_dir_len * sizeof(Node *));
+                        ctx->tail += local_dir_len;
+                        if (local_dir_len == 1) {
+                            pthread_cond_signal(&ctx->cv);
+                        } else {
+                            pthread_cond_broadcast(&ctx->cv);
+                        }
+                    }
+                    if (add_bytes > 0 || add_items > 0) {
+                        propagate_locked(dir, add_bytes, add_items);
+                    }
+                    ctx->version++;
+                }
                 pthread_mutex_unlock(&ctx->mu);
             }
         }
@@ -561,7 +652,10 @@ static void stop_scan(App *app) {
 
     for (int i = 0; i < ctx->nthreads; i++) {
         if (ctx->threads[i]) pthread_join(ctx->threads[i], NULL);
+        free(ctx->args[i].local_dirs);
+        free(ctx->args[i].local_hl);
     }
+    free(ctx->args);
     free(ctx->threads);
     free(ctx->q);
     inoset_free(&ctx->seen_inodes);
@@ -571,12 +665,30 @@ static void stop_scan(App *app) {
     app->scan = NULL;
 }
 
-static bool scan_is_done(App *app) {
-    if (!app->scan) return true;
+static bool scan_is_done(App *app, uint64_t *out_ver) {
+    if (!app->scan) {
+        if (out_ver) *out_ver = app->last_scan_ver;
+        return true;
+    }
     pthread_mutex_lock(&app->scan->mu);
     bool d = app->scan->done;
+    if (out_ver) *out_ver = app->scan->version;
     pthread_mutex_unlock(&app->scan->mu);
     return d;
+}
+
+static void reset_all_arenas(App *app) {
+    arena_reset(&app->arena);
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        arena_reset(&app->worker_arenas[i]);
+    }
+}
+
+static void free_all_arenas(App *app) {
+    arena_free(&app->arena);
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        arena_free(&app->worker_arenas[i]);
+    }
 }
 
 static void start_scan(App *app, bool blocking) {
@@ -584,7 +696,8 @@ static void start_scan(App *app, bool blocking) {
     app->root_node = NULL;
     app->cur_node = NULL;
     app->cur_files_owner = NULL;
-    arena_free(&app->arena);
+    app->last_scan_ver = 0;
+    reset_all_arenas(app);
 
     struct stat rst;
     if (stat(app->root_path, &rst) != 0) return;
@@ -598,13 +711,17 @@ static void start_scan(App *app, bool blocking) {
     root->first_child = NULL;
     root->next_sibling = NULL;
 
-    ScanCtx *ctx = xmalloc(sizeof(ScanCtx));
-    memset(ctx, 0, sizeof(*ctx));
-    ctx->arena = &app->arena;
+    ScanCtx *ctx = calloc(1, sizeof(ScanCtx));
+    if (!ctx) {
+        perror("calloc");
+        exit(1);
+    }
     ctx->root_dev = rst.st_dev;
     pthread_mutex_init(&ctx->mu, NULL);
     pthread_cond_init(&ctx->cv, NULL);
-    scan_push_locked(ctx, root);
+    ctx->cap = 128;
+    ctx->q = xmalloc(ctx->cap * sizeof(Node *));
+    ctx->q[ctx->tail++] = root;
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -612,10 +729,17 @@ static void start_scan(App *app, bool blocking) {
 
     int nw = detect_workers();
     ctx->threads = xmalloc((size_t)nw * sizeof(pthread_t));
+    ctx->args = calloc((size_t)nw, sizeof(ScanWorkerArg));
+    if (!ctx->args) {
+        perror("calloc");
+        exit(1);
+    }
     ctx->nthreads = nw;
     for (int i = 0; i < nw; i++) {
-        if (pthread_create(&ctx->threads[i], &attr, scan_worker, ctx) != 0) {
-            scan_worker(ctx);
+        ctx->args[i].ctx = ctx;
+        ctx->args[i].arena = &app->worker_arenas[i];
+        if (pthread_create(&ctx->threads[i], &attr, scan_worker, &ctx->args[i]) != 0) {
+            scan_worker(&ctx->args[i]);
             ctx->threads[i] = (pthread_t)0;
         }
     }
@@ -659,11 +783,13 @@ static void refresh_cur_files(App *app) {
 
     struct dirent *de;
     while ((de = readdir(dp)) != NULL) {
-        if (de->d_name[0] == '.' &&
-            (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
-            continue;
+        const char *dname = de->d_name;
+        if (is_dot_entry(dname)) continue;
+#ifdef DT_DIR
+        if (de->d_type == DT_DIR) continue;
+#endif
         struct stat st;
-        if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISDIR(st.st_mode))
+        if (fstatat(dfd, dname, &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISDIR(st.st_mode))
             continue;
 
         if (app->cur_files_len == app->cur_files_cap) {
@@ -675,7 +801,7 @@ static void refresh_cur_files(App *app) {
             sz = (uint64_t)st.st_size;
 
         ViewItem *vi = &app->cur_files[app->cur_files_len++];
-        vi->name = arena_strdup(&app->file_arena, de->d_name);
+        vi->name = arena_strdup(&app->file_arena, dname);
         vi->node = NULL;
         vi->size = sz;
         vi->items = 1;
@@ -726,8 +852,9 @@ static void rebuild_view(App *app, bool ascending) {
     }
     if (app->scan) pthread_mutex_unlock(&app->scan->mu);
 
-    for (size_t i = 0; i < app->cur_files_len; i++) {
-        app->view[app->view_len++] = app->cur_files[i];
+    if (app->cur_files_len > 0) {
+        memcpy(app->view + app->view_len, app->cur_files, app->cur_files_len * sizeof(ViewItem));
+        app->view_len += app->cur_files_len;
     }
 
     if (app->view_len > 1) {
@@ -777,7 +904,7 @@ static void render(App *app) {
     if (app->selected >= app->scroll + body_h) app->scroll = app->selected - body_h + 1;
     if (app->scroll < 0) app->scroll = 0;
 
-    bool scanning = !scan_is_done(app);
+    bool scanning = !scan_is_done(app, NULL);
     static const char *const spin_frames[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"};
 
     StrBuf *sb = &app->render_buf;
@@ -798,8 +925,8 @@ static void render(App *app) {
     sb_append_clipped(sb, cur_path, max_path);
     sb_puts(sb, C_HDR_INFO);
     char meta[96];
-    snprintf(meta, sizeof(meta), "  %s  (%s items)", sz_tot, cnt_tot);
-    sb_puts(sb, meta);
+    int mn = snprintf(meta, sizeof(meta), "  %s  (%s items)", sz_tot, cnt_tot);
+    if (mn > 0) sb_append(sb, meta, (size_t)mn);
     if (scanning) {
         sb_puts(sb, "  ");
         sb_puts(sb, C_SCAN);
@@ -834,8 +961,8 @@ static void render(App *app) {
     for (int y = 0; y < body_h; y++) {
         int idx = app->scroll + y;
         char pos[32];
-        snprintf(pos, sizeof(pos), "\x1b[%d;1H\x1b[2K", y + 3);
-        sb_puts(sb, pos);
+        int pn = snprintf(pos, sizeof(pos), "\x1b[%d;1H\x1b[2K", y + 3);
+        if (pn > 0) sb_append(sb, pos, (size_t)pn);
 
         if (idx < (int)app->view_len) {
             const ViewItem *vi = &app->view[idx];
@@ -878,8 +1005,8 @@ static void render(App *app) {
 
         if (need_scroll) {
             bool is_thumb = (y >= sb_thumb_pos && y < sb_thumb_pos + sb_thumb_h);
-            snprintf(pos, sizeof(pos), "\x1b[%d;%dH", y + 3, tw);
-            sb_puts(sb, pos);
+            int spn = snprintf(pos, sizeof(pos), "\x1b[%d;%dH", y + 3, tw);
+            if (spn > 0) sb_append(sb, pos, (size_t)spn);
             sb_puts(sb, is_thumb ? C_SCROLL : C_SEP);
             sb_puts(sb, is_thumb ? "▐" : "│");
             sb_puts(sb, C_RESET);
@@ -951,16 +1078,25 @@ static bool get_cache_path(const char *root_path, char *out, size_t out_sz, bool
     return true;
 }
 
+typedef struct {
+    uint64_t size;
+    uint64_t items;
+    int64_t  mtime_sec;
+    uint32_t name_len;
+    uint32_t nchild;
+} CacheNodeHdr;
+
 static void save_node_rec(FILE *fp, const Node *n) {
-    uint32_t name_len = (uint32_t)strlen(n->name);
+    CacheNodeHdr hdr;
+    hdr.size = n->size;
+    hdr.items = n->items;
+    hdr.mtime_sec = n->mtime_sec;
+    hdr.name_len = (uint32_t)strlen(n->name);
     uint32_t nchild = 0;
     for (Node *c = n->first_child; c; c = c->next_sibling) nchild++;
-    fwrite(&n->size, sizeof(uint64_t), 1, fp);
-    fwrite(&n->items, sizeof(uint64_t), 1, fp);
-    fwrite(&n->mtime_sec, sizeof(int64_t), 1, fp);
-    fwrite(&name_len, sizeof(uint32_t), 1, fp);
-    fwrite(&nchild, sizeof(uint32_t), 1, fp);
-    fwrite(n->name, 1, name_len, fp);
+    hdr.nchild = nchild;
+    fwrite(&hdr, sizeof(hdr), 1, fp);
+    fwrite(n->name, 1, hdr.name_len, fp);
     for (Node *c = n->first_child; c; c = c->next_sibling) {
         save_node_rec(fp, c);
     }
@@ -972,6 +1108,8 @@ static void save_cache(const App *app) {
     if (!get_cache_path(app->root_path, cpath, sizeof(cpath), true)) return;
     FILE *fp = fopen(cpath, "wb");
     if (!fp) return;
+    char *iobuf = malloc(CACHE_IO_BUF);
+    if (iobuf) setvbuf(fp, iobuf, _IOFBF, CACHE_IO_BUF);
     static const char magic[4] = {'D', 'A', 'C', '3'};
     uint32_t rlen = (uint32_t)strlen(app->root_path);
     fwrite(magic, 1, 4, fp);
@@ -979,33 +1117,28 @@ static void save_cache(const App *app) {
     fwrite(app->root_path, 1, rlen, fp);
     save_node_rec(fp, app->root_node);
     fclose(fp);
+    free(iobuf);
 }
 
 static Node *load_node_rec(FILE *fp, Arena *a, Node *parent) {
-    uint64_t sz = 0, items = 0;
-    int64_t mtime = 0;
-    uint32_t name_len = 0, nchild = 0;
-    if (fread(&sz, sizeof(uint64_t), 1, fp) != 1) return NULL;
-    if (fread(&items, sizeof(uint64_t), 1, fp) != 1) return NULL;
-    if (fread(&mtime, sizeof(int64_t), 1, fp) != 1) return NULL;
-    if (fread(&name_len, sizeof(uint32_t), 1, fp) != 1) return NULL;
-    if (fread(&nchild, sizeof(uint32_t), 1, fp) != 1) return NULL;
-    if (name_len >= PATH_MAX) return NULL;
+    CacheNodeHdr hdr;
+    if (fread(&hdr, sizeof(hdr), 1, fp) != 1) return NULL;
+    if (hdr.name_len >= PATH_MAX) return NULL;
 
-    char name[PATH_MAX];
-    if (fread(name, 1, name_len, fp) != name_len) return NULL;
-    name[name_len] = '\0';
+    char *name = arena_alloc(a, (size_t)hdr.name_len + 1, 1);
+    if (hdr.name_len > 0 && fread(name, 1, hdr.name_len, fp) != hdr.name_len) return NULL;
+    name[hdr.name_len] = '\0';
 
     Node *n = arena_alloc(a, sizeof(Node), _Alignof(Node));
-    n->size = sz;
-    n->items = items;
-    n->mtime_sec = mtime;
-    n->name = arena_strdup(a, name);
+    n->size = hdr.size;
+    n->items = hdr.items;
+    n->mtime_sec = hdr.mtime_sec;
+    n->name = name;
     n->parent = parent;
     n->first_child = NULL;
     n->next_sibling = NULL;
 
-    for (uint32_t i = 0; i < nchild; i++) {
+    for (uint32_t i = 0; i < hdr.nchild; i++) {
         Node *child = load_node_rec(fp, a, n);
         if (!child) return NULL;
         child->next_sibling = n->first_child;
@@ -1019,36 +1152,40 @@ static bool load_cache(App *app) {
     if (!get_cache_path(app->root_path, cpath, sizeof(cpath), false)) return false;
     FILE *fp = fopen(cpath, "rb");
     if (!fp) return false;
+    char *iobuf = malloc(CACHE_IO_BUF);
+    if (iobuf) setvbuf(fp, iobuf, _IOFBF, CACHE_IO_BUF);
 
     char magic[4];
     uint32_t rlen = 0;
     if (fread(magic, 1, 4, fp) != 4 || memcmp(magic, "DAC3", 4) != 0 ||
         fread(&rlen, sizeof(uint32_t), 1, fp) != 1 || rlen >= PATH_MAX) {
         fclose(fp);
+        free(iobuf);
         return false;
     }
     char rbuf[PATH_MAX];
     if (fread(rbuf, 1, rlen, fp) != rlen) {
         fclose(fp);
+        free(iobuf);
         return false;
     }
     rbuf[rlen] = '\0';
     if (strcmp(rbuf, app->root_path) != 0) {
         fclose(fp);
-        return false;
-    }
-
-    Arena tmp = {0};
-    Node *root = load_node_rec(fp, &tmp, NULL);
-    fclose(fp);
-    if (!root) {
-        arena_free(&tmp);
+        free(iobuf);
         return false;
     }
 
     stop_scan(app);
-    arena_free(&app->arena);
-    app->arena = tmp;
+    reset_all_arenas(app);
+    Node *root = load_node_rec(fp, &app->arena, NULL);
+    fclose(fp);
+    free(iobuf);
+    if (!root) {
+        reset_all_arenas(app);
+        return false;
+    }
+
     app->root_node = root;
     app->cur_node = root;
     app->cur_files_owner = NULL;
@@ -1057,23 +1194,39 @@ static bool load_cache(App *app) {
     return true;
 }
 
-static bool cache_dir_fresh(const Node *n, const char *path) {
-    if (is_virtual_fs_path(path)) return true;
+static bool cache_dir_fresh(const Node *n, char *path, size_t path_len) {
+    if (is_virtual_fs_path(path, path_len)) return true;
     struct stat st;
     if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
     if ((int64_t)st.st_mtime != n->mtime_sec) return false;
 
     for (Node *c = n->first_child; c; c = c->next_sibling) {
-        char cpath[PATH_MAX];
-        join_path(cpath, sizeof(cpath), path, c->name);
-        if (!cache_dir_fresh(c, cpath)) return false;
+        size_t nlen = strlen(c->name);
+        size_t saved = path_len;
+        if (path_len == 1 && path[0] == '/') {
+            if (1 + nlen >= PATH_MAX) return false;
+            memcpy(path + 1, c->name, nlen);
+            path[1 + nlen] = '\0';
+            if (!cache_dir_fresh(c, path, 1 + nlen)) return false;
+        } else {
+            if (path_len + 1 + nlen >= PATH_MAX) return false;
+            path[path_len] = '/';
+            memcpy(path + path_len + 1, c->name, nlen);
+            path[path_len + 1 + nlen] = '\0';
+            if (!cache_dir_fresh(c, path, path_len + 1 + nlen)) return false;
+        }
+        path[saved] = '\0';
     }
     return true;
 }
 
 static bool cache_is_fresh(const Node *root) {
     if (!root) return false;
-    return cache_dir_fresh(root, root->name);
+    char path[PATH_MAX];
+    size_t len = strlen(root->name);
+    if (len >= sizeof(path)) return false;
+    memcpy(path, root->name, len + 1);
+    return cache_dir_fresh(root, path, len);
 }
 
 static void handle_key(App *app, unsigned char c) {
@@ -1179,7 +1332,7 @@ static void app_cleanup(App *app) {
     free(app->cur_files);
     free(app->render_buf.data);
     arena_free(&app->file_arena);
-    arena_free(&app->arena);
+    free_all_arenas(app);
 }
 
 int main(int argc, char **argv) {
@@ -1239,12 +1392,17 @@ int main(int argc, char **argv) {
             break;
         }
 
-        bool scanning = !scan_is_done(&app);
+        uint64_t ver = 0;
+        bool scanning = !scan_is_done(&app, &ver);
         if (scanning) {
             app.spin++;
-            rebuild_view(&app, false);
+            if (ver != app.last_scan_ver) {
+                app.last_scan_ver = ver;
+                rebuild_view(&app, false);
+            }
             dirty = true;
         } else if (app.need_cache_save) {
+            app.last_scan_ver = ver;
             rebuild_view(&app, false);
             save_cache(&app);
             app.need_cache_save = false;
